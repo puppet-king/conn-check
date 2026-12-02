@@ -110,6 +110,19 @@
       }
     }
 
+    function describeStatus(status, ok) {
+      if (status === 'INVALID_URL') return '目标地址格式无效';
+      if (status === 'REACHABLE_NO_CORS') return '底层已通（DNS/TCP/TLS 正常，服务端已回包）；因未开 CORS 无法读状态码，请用 traceId 查服务端/WAF 日志确认是 200 还是 403/502';
+      if (status === 'TIMEOUT') return `连接超时（>${TIMEOUT_MS / 1000}s）：可能跨境丢包、IPv6 黑洞或防火墙丢弃海外包`;
+      if (status === 'UNREACHABLE') return '无法连接：DNS 解析失败、TCP 被拒、TLS 握手失败或被防火墙/WAF 阻断';
+      if (status.startsWith('HTTP_')) {
+        return ok
+          ? `完全可达：${status} 正常响应`
+          : `网络已通但服务报错：${status}（请查 WAF 拦截、鉴权或 CDN 回源）`;
+      }
+      return status;
+    }
+
     // ponytail: 先 cors 拿精确 HTTP 状态码，快速 TypeError 再用 no-cors 区分“服务端可达但未开 CORS”与“真实网络不可达”
     async function probeTarget(target, traceId) {
       let probeUrl;
@@ -118,26 +131,29 @@
         u.searchParams.set('_diag', traceId);
         probeUrl = u.toString();
       } catch {
-        return { name: target.name, url: target.url, status: 'INVALID_URL' };
+        return { name: target.name, url: target.url, ok: false, status: 'INVALID_URL', desc: describeStatus('INVALID_URL', false) };
       }
 
       try {
         const { res, ms } = await fetchWithTimeout(probeUrl, { mode: 'cors' });
-        return { name: target.name, url: target.url, ok: res.ok, status: `HTTP_${res.status}`, ms };
+        const status = `HTTP_${res.status}`;
+        return { name: target.name, url: target.url, ok: res.ok, status, ms, desc: describeStatus(status, res.ok) };
       } catch (e) {
         if (e.name === 'AbortError') {
-          return { name: target.name, url: target.url, ok: false, status: 'TIMEOUT', ms: e.elapsedMs };
+          return { name: target.name, url: target.url, ok: false, status: 'TIMEOUT', ms: e.elapsedMs, desc: describeStatus('TIMEOUT', false) };
         }
         try {
           const { ms } = await fetchWithTimeout(probeUrl, { mode: 'no-cors' });
-          return { name: target.name, url: target.url, ok: true, status: 'REACHABLE_NO_CORS', ms };
+          return { name: target.name, url: target.url, ok: true, status: 'REACHABLE_NO_CORS', ms, desc: describeStatus('REACHABLE_NO_CORS', true) };
         } catch (e2) {
+          const status = e2.name === 'AbortError' ? 'TIMEOUT' : 'UNREACHABLE';
           return {
             name: target.name,
             url: target.url,
             ok: false,
-            status: e2.name === 'AbortError' ? 'TIMEOUT' : 'UNREACHABLE',
+            status,
             ms: e2.elapsedMs,
+            desc: describeStatus(status, false),
             error: e2.message,
           };
         }
@@ -155,13 +171,13 @@
 
       for (const r of [data.baseline, ...data.targets]) {
         const cls = r.ok ? (r.status === 'REACHABLE_NO_CORS' ? 'warn' : 'ok') : 'err';
-        const label = r.ok ? `${r.status} (${r.ms}ms)` : `${r.status} (${r.ms ?? '-'}ms)`;
-        rows.push([r.name, label, cls]);
+        const label = `${r.status} (${r.ms ?? '-'}ms)`;
+        rows.push([r.name, label, cls, r.desc]);
       }
 
       const container = $('summary');
       container.textContent = '';
-      for (const [k, v, cls] of rows) {
+      for (const [k, v, cls, desc] of rows) {
         const row = document.createElement('div');
         row.className = 'row';
         const left = document.createElement('span');
@@ -171,6 +187,12 @@
         right.textContent = v;
         row.append(left, right);
         container.append(row);
+        if (desc) {
+          const hint = document.createElement('div');
+          hint.style.cssText = 'font-size:0.8rem;color:var(--muted);padding:0 0 6px;';
+          hint.textContent = desc;
+          container.append(hint);
+        }
       }
     }
 
