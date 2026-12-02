@@ -100,14 +100,39 @@
       }
     }
 
-    async function resolveDns(host, type) {
+    function toEcsSubnet(ip) {
+      if (!ip) return '';
+      if (ip.includes(':')) return `${ip}/56`;
+      const parts = ip.split('.');
+      return parts.length === 4 ? `${parts[0]}.${parts[1]}.${parts[2]}.0/24` : '';
+    }
+
+    async function resolveDns(host, ecs) {
+      const query = async (type) => {
+        const qs = new URLSearchParams({ name: host, type });
+        if (ecs) qs.set('edns_client_subnet', ecs);
+        const { res } = await fetchWithTimeout(`https://dns.google/resolve?${qs}`, {}, 5000);
+        return res.json();
+      };
       try {
-        const { res } = await fetchWithTimeout(`https://dns.google/resolve?name=${encodeURIComponent(host)}&type=${type}`, {}, 5000);
-        const d = await res.json();
-        return (d.Answer || []).filter((a) => a.type === (type === 'A' ? 1 : 28)).map((a) => a.data);
+        const [aRes, aaaaRes] = await Promise.all([query('A'), query('AAAA')]);
+        const cnames = (aRes.Answer || []).filter((r) => r.type === 5).map((r) => r.data);
+        const A = (aRes.Answer || []).filter((r) => r.type === 1).map((r) => r.data);
+        const AAAA = (aaaaRes.Answer || []).filter((r) => r.type === 28).map((r) => r.data);
+        return { ecs: ecs || null, CNAME: cnames, A, AAAA };
       } catch {
-        return ['query_failed'];
+        return { ecs: ecs || null, error: 'query_failed' };
       }
+    }
+
+    const NODE_HEADER_KEYS = ['x-node-id', 'cf-ray', 'x-amz-cf-pop', 'x-served-by', 'x-cache', 'via', 'server'];
+    function pickNodeHeaders(headers) {
+      const out = {};
+      for (const k of NODE_HEADER_KEYS) {
+        const v = headers.get(k);
+        if (v) out[k] = v;
+      }
+      return Object.keys(out).length ? out : undefined;
     }
 
     function describeStatus(status, ok) {
@@ -137,7 +162,8 @@
       try {
         const { res, ms } = await fetchWithTimeout(probeUrl, { mode: 'cors' });
         const status = `HTTP_${res.status}`;
-        return { name: target.name, url: target.url, ok: res.ok, status, ms, desc: describeStatus(status, res.ok) };
+        const nodeHeaders = pickNodeHeaders(res.headers);
+        return { name: target.name, url: target.url, ok: res.ok, status, ms, ...(nodeHeaders && { nodeHeaders }), desc: describeStatus(status, res.ok) };
       } catch (e) {
         if (e.name === 'AbortError') {
           return { name: target.name, url: target.url, ok: false, status: 'TIMEOUT', ms: e.elapsedMs, desc: describeStatus('TIMEOUT', false) };
@@ -209,15 +235,19 @@
       const targets = getTargets();
       const hosts = [...new Set(targets.map((t) => { try { return new URL(t.url).hostname; } catch { return null; } }).filter(Boolean))];
 
+      const cfTracePromise = getCloudflareTrace();
       const [cfTrace, geo, v4, v6, preferred, baseline, targetResults, dnsEntries] = await Promise.all([
-        getCloudflareTrace(),
+        cfTracePromise,
         getGeoIsp(),
         getIp('https://api.ipify.org?format=json'),
         getIp('https://api6.ipify.org?format=json'),
         getIp('https://api64.ipify.org?format=json'),
         probeTarget({ name: '公网对照组 / Baseline (CF)', url: 'https://www.cloudflare.com/favicon.ico' }, traceId),
         Promise.all(targets.map((t) => probeTarget(t, traceId))),
-        Promise.all(hosts.map(async (h) => [h, { A: await resolveDns(h, 'A'), AAAA: await resolveDns(h, 'AAAA') }])),
+        cfTracePromise.then((cf) => {
+          const ecs = toEcsSubnet(cf.ip);
+          return Promise.all(hosts.map(async (h) => [h, await resolveDns(h, ecs)]));
+        }),
       ]);
 
       const prefersIPv6 = Boolean(preferred.ip && preferred.ip.includes(':'));
